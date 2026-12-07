@@ -1,0 +1,120 @@
+# KubeVirt / OpenShift Virtualization alert rules
+#
+# ✅ VERIFIED against IBM's curated [KubeVirt] templates on 2026-07-01, read back
+#    from real enabled alerts in a test monitoring instance (eu-de) via the Monitoring REST API
+#    (GET /api/alerts). These are IBM's exact PromQL conditions, not reconstructions.
+#
+# Notes:
+#   - The `{kube_cluster_name=~".*", kube_namespace_name=~".*"}` matchers are the
+#     scope placeholders IBM injects (here "any" = match all). Narrow them (or drop
+#     them) to scope an alert to specific clusters/namespaces.
+#   - `sum by (namespace, name)` yields one series per VM (name = VMI name).
+#   - `for:` values below are IBM's alert "timespan" (300s = 5m, 600s = 10m).
+#   - Rate windows ([5m]/[10m]) are inside the expressions exactly as IBM defines them.
+
+groups:
+  - name: kubevirt.rules
+    rules:
+      # [KubeVirt] High vCPU Wait Time (medium)
+      - alert: KubeVirtHighVcpuWaitTime
+        expr: |
+          sum by (namespace, name) (
+            rate(kubevirt_vmi_vcpu_delay_seconds_total{kube_cluster_name=~".*", kube_namespace_name=~".*"}[5m])
+          ) > 0.15
+        for: 5m
+        labels:
+          severity: medium
+          integration: kubevirt
+        annotations:
+          summary: "High vCPU wait time on VM {{ $labels.name }}"
+          description: "vCPU delay > 0.15 for 5m on {{ $labels.namespace }}/{{ $labels.name }} — CPU contention on the node."
+
+      # [KubeVirt] Memory Pressure Low Available Memory (medium)
+      # Used fraction = 1 - available/domain; fires when > 0.85 (i.e. available < 15%).
+      # kubevirt_vmi_memory_available_bytes is guest-visible → needs qemu-guest-agent.
+      - alert: KubeVirtMemoryPressureLowAvailableMemory
+        expr: |
+          1 -
+          (
+            sum by (namespace, name) (
+              avg_over_time(kubevirt_vmi_memory_available_bytes{kube_cluster_name=~".*"}[5m])
+            )
+            /
+            sum by (namespace, name) (
+              avg_over_time(kubevirt_vmi_memory_domain_bytes{kube_cluster_name=~".*"}[5m])
+            )
+          ) > 0.85
+        for: 5m
+        labels:
+          severity: medium
+          integration: kubevirt
+        annotations:
+          summary: "Low available memory on VM {{ $labels.name }}"
+          description: "Available memory < 15% of domain for 5m on {{ $labels.namespace }}/{{ $labels.name }}. (Needs qemu-guest-agent.)"
+
+      # [KubeVirt] High Network Error Rate (medium)
+      # Errors as a percentage of total packets (rx + tx), 10m rate windows.
+      - alert: KubeVirtHighNetworkErrorRate
+        expr: |
+          (
+            sum by (namespace, name) (
+              rate(kubevirt_vmi_network_transmit_errors_total{kube_cluster_name=~".*"}[10m]) +
+              rate(kubevirt_vmi_network_receive_errors_total{kube_cluster_name=~".*"}[10m])
+            )
+            /
+            sum by (namespace, name) (
+              rate(kubevirt_vmi_network_transmit_packets_total{kube_cluster_name=~".*"}[10m]) +
+              rate(kubevirt_vmi_network_receive_packets_total{kube_cluster_name=~".*"}[10m])
+            )
+          ) * 100 > 1
+        for: 5m
+        labels:
+          severity: medium
+          integration: kubevirt
+        annotations:
+          summary: "High network error rate on VM {{ $labels.name }}"
+          description: "Network errors > 1% of traffic for 5m on {{ $labels.namespace }}/{{ $labels.name }}."
+
+      # [KubeVirt] Storage I/O Latency High (medium)
+      # Avg latency (s) = total I/O time / total IOPS, over read + write, 10m windows.
+      # NOTE: IBM's threshold is > 0.1 (100ms), though the library subtitle says "50ms".
+      - alert: KubeVirtStorageIOLatencyHigh
+        expr: |
+          (
+            sum by (namespace, name) (
+              rate(kubevirt_vmi_storage_write_times_seconds_total{kube_cluster_name=~".*"}[10m]) +
+              rate(kubevirt_vmi_storage_read_times_seconds_total{kube_cluster_name=~".*"}[10m])
+            )
+            /
+            sum by (namespace, name) (
+              rate(kubevirt_vmi_storage_iops_write_total{kube_cluster_name=~".*"}[10m]) +
+              rate(kubevirt_vmi_storage_iops_read_total{kube_cluster_name=~".*"}[10m])
+            )
+          ) > 0.1
+        for: 10m
+        labels:
+          severity: medium
+          integration: kubevirt
+        annotations:
+          summary: "High storage I/O latency on VM {{ $labels.name }}"
+          description: "Average storage I/O latency > 0.1s for 10m on {{ $labels.namespace }}/{{ $labels.name }}."
+
+      # [KubeVirt] Virtual Machine Instances Not Running (high)
+      # VMs whose kubevirt_vm_info reports status="running" but for which no
+      # kubevirt_vmi_info has been observed in the last 5m (no live instance).
+      - alert: KubeVirtVirtualMachineInstancesNotRunning
+        expr: |
+          max by (kube_cluster_name, kube_namespace_name, namespace, name) (
+            kubevirt_vm_info{status="running", kube_cluster_name=~".*", kube_namespace_name=~".*"}
+          )
+          unless on (kube_cluster_name, kube_namespace_name, namespace, name)
+          max by (kube_cluster_name, kube_namespace_name, namespace, name) (
+            max_over_time(kubevirt_vmi_info[5m])
+          )
+        for: 5m
+        labels:
+          severity: high
+          integration: kubevirt
+        annotations:
+          summary: "VirtualMachineInstance not running"
+          description: "A VM is marked running but no instance has been observed for 5m ({{ $labels.namespace }}/{{ $labels.name }})."
